@@ -1,6 +1,9 @@
 """Test of the harness on this branch, WITHOUT a model call and WITHOUT the AERONET data.
 
-    python tests/test_changes.py            (about 3 minutes; needs Docker)
+    python tests/test_changes.py                   (about 3 minutes; needs Docker)
+    python tests/test_changes.py --windows-path    on Linux or a Mac: talk to the sandbox the way a Windows machine does
+
+Runs on Linux, Mac and Windows. On Windows the checks that need a link made by the sandbox are left out.
 
 - The model is a fake one (Pydantic AI's FunctionModel): a small Python function plays the model's part, so no
   request leaves this machine and nothing is billed.
@@ -21,11 +24,13 @@ import yaml
 ROOT  = Path(__file__).resolve().parent.parent
 DUMMY = ROOT / "DATA" / "DUMMY"
 sys.path.insert(0, str(ROOT))
+sys.stdout.reconfigure(encoding="utf-8")                     # the lines and arrows printed here, also on a Windows console
+LINKS = sys.platform != "win32"                              # a link made by the sandbox in a folder of a Windows drive is not counted on
 
 # ── set up: dummy tables, a test config, an empty conversation folder ────────────────────────────────────────────
 if len(list((DUMMY / "tables").glob("*.parquet"))) != 20:
     subprocess.run([sys.executable, str(ROOT / "tests" / "make_dummy_data.py")], check=True)
-cfg = yaml.safe_load((ROOT / "config" / "config.yaml").read_text())
+cfg = yaml.safe_load((ROOT / "config" / "config.yaml").read_text(encoding="utf-8"))
 cfg["data_dir"], cfg["conversation_dir"] = "DATA/DUMMY/tables", "DATA/DUMMY/conversations"
 cfg["sandbox"]["memory"] = "1g"                              # the dummy tables are tiny; the memory test fills this fast
 (DUMMY / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
@@ -53,6 +58,10 @@ from src.tools.geo_tools import nearest_sites, site_coverage
 from src.tools.history_tools import fetch_turn
 import sandbox as sb
 
+if "--windows-path" in sys.argv:
+    sb.WINDOWS = True                                        # every sandbox call below goes the Windows way
+SECRET = DUMMY / "file_of_this_machine.txt"                  # stands for any file of this machine outside the conversation folder
+SECRET.write_text("TEXT-ONLY-THIS-MACHINE-HOLDS")
 results = []
 
 
@@ -119,11 +128,11 @@ print(f"machine: {platform.system()} {platform.machine()}; model calls made by t
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════════════════════════
 section("0 · config: NASA endpoint kept, prices line commented out, nothing else changed")
-real = yaml.safe_load((ROOT / "config" / "config.yaml").read_text())
-on_mac = yaml.safe_load(subprocess.run(["git", "show", "mac:config/config.yaml"], capture_output=True, text=True, cwd=ROOT).stdout)
+real = yaml.safe_load((ROOT / "config" / "config.yaml").read_text(encoding="utf-8"))
+on_mac = yaml.safe_load(subprocess.run(["git", "show", "origin/mac:config/config.yaml"], capture_output=True, text=True, cwd=ROOT).stdout)
 differs = sorted(k for k in on_mac if on_mac[k] != real.get(k))
 in_model = {k: f"{on_mac['model'][k]} -> {real['model'][k]}" for k in real["model"] if on_mac["model"][k] != real["model"][k]}
-check("config.yaml against the one on `mac`: the prices line is gone; apart from the model section nothing differs",
+check("config.yaml against the one on `origin/mac`: the prices line is gone; apart from the model section nothing differs",
       "prices" in on_mac and "prices" not in real and set(differs) <= {"prices", "model"}, f"differs: {differs}; in the model section: {in_model or 'nothing'}")
 check("model section is the NASA endpoint", real["model"]["provider"] == "openai-responses" and "nasa.gov" in real["model"]["base_url"], real["model"]["base_url"])
 check("no custom prices are applied", config.PRICES == {}, config.PRICES)
@@ -148,12 +157,13 @@ new("test_sandbox")
 check("the sandbox starts and answers", sb.running("test_sandbox"), f"container id {sandbox_state.sandbox_id()}")
 lost = sum(1 for i in range(100) if not isinstance(sb.exec_code("test_sandbox", "1 + 1").get("result"), str))
 check("100 calls in a row: no reply is lost", lost == 0, f"{lost} lost; this machine talks to the sandbox through "
-      + ("docker exec (Mac)" if sys.platform == "darwin" else "the socket file (Linux)"))
+      + ("docker exec with pipes (the Windows way)" if sb.WINDOWS else "docker exec (the Mac way)" if sys.platform == "darwin" else "the socket file (the Linux way)"))
 flags = subprocess.run(["docker", "inspect", "test_sandbox", "--format", "{{.HostConfig.SecurityOpt}} {{.HostConfig.NetworkMode}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}}"],
                        capture_output=True, text=True).stdout.strip()
 check("docker flags: no-new-privileges, no network, read-only image, no capabilities", flags == "[no-new-privileges] none true [ALL]", flags)
 out = run_python("print(open('/proc/self/status').read().split('NoNewPrivs:')[1].split()[0]); import os; print(os.getuid() != 0)")
-check("inside the container: NoNewPrivs is 1 and the user is not root", "stdout:\n1\nTrue" in out, out)
+not_root = hasattr(os, "getuid")                             # Linux, Mac: your own user. Windows has no user ids: root, without any capability
+check("inside the container: NoNewPrivs is 1" + (" and the user is not root" if not_root else " (the user is root on a Windows host)"), f"stdout:\n1\n{not_root}" in out, out)
 out = run_python("import socket\ns = socket.socket(); s.settimeout(3)\ntry:\n    s.connect(('1.1.1.1', 53)); print('CONNECTED')\nexcept OSError as e:\n    print('no network:', e)")
 check("no network inside", "no network:" in out and "CONNECTED" not in out, out)
 out = run_python("open('/data/new_file.txt', 'w')")
@@ -182,16 +192,17 @@ out = run_python("fig, ax = plt.subplots(); ax.plot([1, 2, 3]); fig.savefig('/wo
 check("a saved figure is shown to the model (text, label line, image)", isinstance(out, list) and len(out) == 3 and "[image: real.png," in out[1], out[:2])
 out = run_python("fig, ax = plt.subplots(); ax.plot([3, 2, 1])")
 check("a figure left unsaved is auto-saved as fig_001.png and shown", isinstance(out, list) and "figures saved: fig_001.png" in out[0], out[:2])
-out = run_python("import os\nos.symlink('/etc/hostname', '/workspace/outside.png')\nos.symlink('real.png', '/workspace/inside.png')\nopen('/workspace/notes.csv', 'w').write('a,b')")
-hostname = open("/etc/hostname").read().strip()
-check("a link to a file of this machine is listed but not shown", "[image: outside.png: not a file in /workspace, not shown]" in out, [o for o in out if isinstance(o, str)])
-seen = view_figure("outside.png")
-check("view_figure refuses a link that points out of the folder", isinstance(seen, str) and "no such file" in seen, seen)
+run_python("open('/workspace/notes.csv', 'w').write('a,b')")
+if LINKS:
+    out = run_python(f"import os\nos.symlink({str(SECRET)!r}, '/workspace/outside.png')\nos.symlink('real.png', '/workspace/inside.png')")
+    check("a link saved as a figure is listed but not shown", "[image: inside.png: not a file in /workspace, not shown]" in out, [o for o in out if isinstance(o, str)])
+    seen = view_figure("outside.png")
+    check("view_figure refuses a link that points out of the folder", isinstance(seen, str) and "no such file" in seen, seen)
+    check("view_figure refuses every link, also one that stays inside the folder (files are opened without following links)",
+          "no such file" in str(view_figure("inside.png")), view_figure("inside.png"))
 check("view_figure refuses a path with ..", "no such file" in str(view_figure("../../config.yaml.png")), view_figure("../../config.yaml.png"))
 check("view_figure shows a real PNG", isinstance(view_figure("real.png"), list) and "[image: real.png," in view_figure("real.png")[0], view_figure("real.png")[0])
 check("view_figure accepts the /workspace/ prefix", isinstance(view_figure("/workspace/real.png"), list))
-check("view_figure refuses every link, also one that stays inside the folder (files are opened without following links)",
-      "no such file" in str(view_figure("inside.png")), view_figure("inside.png"))
 check("view_figure refuses a file that is not a PNG", "only PNG files" in view_figure("notes.csv"), view_figure("notes.csv"))
 check("view_figure says so when the file does not exist", "no such file" in view_figure("nothing.png"), view_figure("nothing.png"))
 
@@ -229,12 +240,16 @@ out = run_python("kept_number")
 check("after that the sandbox still has its variables", "result:\n41" in out, out)
 
 section("6 · sandbox: why it stopped (the host never reads or writes _killed.txt)")
-run_python("import os; os.symlink('/etc/hostname', '/workspace/_killed.txt')")              # what the old code would have read
+if LINKS:
+    run_python(f"import os; os.symlink({str(SECRET)!r}, '/workspace/_killed.txt')")           # what the old code would have read
+else:
+    run_python("open('/workspace/_killed.txt', 'w').write('TEXT-ONLY-THIS-MACHINE-HOLDS')")
 sb.stop("test_sandbox")
 r = sb.exec_code("test_sandbox", "1")
-check("stopped by the user: the fixed reason, and the linked file of this machine is not read",
-      sb.STOP_REASON in r["error"] and hostname not in r["error"], r["error"])
-check("the host did not touch the _killed.txt link", os.path.islink(current.WORKSPACE / "_killed.txt"))
+check("stopped by the user: the fixed reason, and what _killed.txt holds or points to is not read",
+      sb.STOP_REASON in r["error"] and SECRET.read_text() not in r["error"], r["error"])
+if LINKS:
+    check("the host did not touch the _killed.txt link", os.path.islink(current.WORKSPACE / "_killed.txt"))
 out = run_python("kept_number")
 check("the next run_python starts a fresh sandbox: variables gone, files kept",
       "NameError" in out and (current.WORKSPACE / "real.png").exists() and sb.running("test_sandbox"), out)
@@ -406,7 +421,8 @@ check("a forced turn is shown with its answer and a warning line", "forced: a us
 check("a stopped turn is shown as stopped, without an answer", "stopped by a usage limit: no answer stored" in shown_as(stopped_turn))
 check("a normal turn has neither line", "forced" not in shown_as(1) and "stopped" not in shown_as(1) and "plain answer" in shown_as(1))
 sb.stop(current.ID)
-started = subprocess.run([sys.executable, "-m", "src.terminal"], input="/new test_terminal\n/state\n/stop\n/list\n/quit\n", capture_output=True, text=True, cwd=ROOT, timeout=300)
+started = subprocess.run([sys.executable, "-m", "src.terminal"], input="/new test_terminal\n/state\n/stop\n/list\n/quit\n", capture_output=True, text=True, encoding="utf-8",
+                         cwd=ROOT, timeout=300, env={**os.environ, "PYTHONUTF8": "1"})
 check("python -m src.terminal starts with the NASA model, makes a conversation, shows the state block with the time, stops",
       started.returncode == 0 and "AERONET agent" in started.stdout and f"{config.MODEL_ID} (openai-responses)" in started.stdout and "time now: 20" in started.stdout
       and "sandbox test_terminal stopped" in started.stdout, started.stdout[-300:] + started.stderr[-300:])

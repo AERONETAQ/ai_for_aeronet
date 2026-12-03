@@ -39,11 +39,12 @@ def open_in_folder(folder, name):
     - the name may hold no path (no "/", no "..");
     - the file is opened WITHOUT following a link (O_NOFOLLOW) and the caller reads from what was opened, so
       swapping the file for a link to another file of this machine, between a check and the read, gains nothing;
-    - only a regular file passes (O_NONBLOCK: a named pipe must not hang the open)."""
-    if not FILE_NAME.fullmatch(name) or name in (".", ".."):
+    - only a regular file passes (O_NONBLOCK: a named pipe must not hang the open).
+    Windows has neither flag: there a link is refused by the check alone, and O_BINARY keeps the bytes as they are."""
+    if not FILE_NAME.fullmatch(name) or name in (".", "..") or (folder / name).is_symlink():
         return None
     try:
-        fd = os.open(folder / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(folder / name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
     except OSError:
         return None
     if not stat.S_ISREG(os.fstat(fd).st_mode):

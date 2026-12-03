@@ -2,6 +2,12 @@
 Host-side client for the sandbox: start/stop a container per conversation and call
 the 4 endpoints of exec_server.py (exec / state / reset / env) over its Unix socket.
 
+How the host reaches that socket depends on the machine (call()):
+  Linux    straight to the socket file in the conversation folder
+  Mac      through `docker exec` (DockerExecHTTP): Docker Desktop does not let the host connect to the file
+  Windows  through `docker exec` with plain pipes (call_through_docker_exec); the socket itself is in the
+           container's /tmp, because a socket file cannot be counted on in a folder of a Windows drive
+
 Folders:  <repo>/conversation_data/<conversation_id>/  = the container's /workspace  (gitignored)
 Container name = conversation_id.
 """
@@ -12,6 +18,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR     = PROJECT_ROOT / "DATA" / "PROCESSED"     # every parquet the notebooks wrote, mounted read-only under /data
 CONV_DIR     = PROJECT_ROOT / "conversation_data"     # one sub-folder per conversation (gitignored)
 IMAGE        = "aeronet-sandbox"
+WINDOWS      = sys.platform == "win32"                 # tests set this to True to run the Windows path on another machine
 STOP_REASON  = ("stopped by one of: the memory limit, the /workspace storage cap (newest files deleted to get "
                 "back under it), the idle timeout, or the user")  # the one message for a gone container. The host never reads
                                                                   # a file from /workspace: the container could make it a symlink
@@ -96,11 +103,14 @@ def start(conv_id, memory="2g", cpus=2, workspace_gb=1, idle_minutes=60):
         "--ulimit", f"fsize={int(workspace_gb * 1e9)}",              # no single file above N GB (kernel enforced)
         "--cap-drop", "ALL",                                         # no privileges at all
         "--security-opt", "no-new-privileges",                       # and no way to gain any (setuid programs)
-        "--user", f"{os.getuid()}:{os.getgid()}",                    # files it writes are yours, not root's
         "-e", f"WORKSPACE_GB={workspace_gb}", "-e", f"IDLE_MINUTES={idle_minutes}",
         "-v", f"{DATA_DIR}:/data:ro",                                # the data folder (the parquet tables), read-only
-        "-v", f"{ws}:/workspace",                                    # the only writable place (+ the socket)
-        IMAGE]
+        "-v", f"{ws}:/workspace"]                                    # the only writable place (+ the socket)
+    if hasattr(os, "getuid"):                                        # Linux, Mac: files it writes are yours, not root's.
+        cmd += ["--user", f"{os.getuid()}:{os.getgid()}"]            # Windows has no user ids; Docker Desktop gives the files to you
+    if WINDOWS:
+        cmd += ["-e", "EXEC_SOCKET=/tmp/exec.sock"]                  # the socket in the container's own /tmp (see the top of this file)
+    cmd.append(IMAGE)
     container_id = subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.strip()
     threading.Thread(target=_host_storage_guard, args=(conv_id, container_id, int(workspace_gb * 1e9)), daemon=True).start()
     for _ in range(100):                                             # wait until the server answers
@@ -192,7 +202,50 @@ class DockerExecHTTP(http.client.HTTPConnection):
         self.proc = None
 
 
+CLIENT = r"""
+import http.client, json, os, socket, sys
+endpoint, payload = json.loads(sys.stdin.readline())               # the request: one line from the host
+
+class Unix(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(os.environ.get('EXEC_SOCKET', '/workspace/exec.sock'))
+
+conn = Unix('localhost')
+if payload is None:
+    conn.request('GET', endpoint)
+else:
+    conn.request('POST', endpoint, body=json.dumps(payload), headers={'Content-Type': 'application/json'})
+sys.stdout.write(conn.getresponse().read().decode() + '\n')       # the reply: one line of JSON
+sys.stdout.flush()
+sys.stdin.read()                                                   # stay until the host has read the line and hangs up:
+"""                                                                # Docker can drop the last output of a process that exits at once
+
+
+def call_through_docker_exec(conv_id, endpoint, payload, timeout):
+    """One request to the exec server by way of a small program started inside the container (CLIENT): the
+    request goes to it as one line, the reply comes back as one line. Only pipes, so it runs on Windows.
+    Raises ConnectionError (an OSError, like a dead socket) when no reply comes."""
+    proc = subprocess.Popen(["docker", "exec", "-i", conv_id, "python", "-u", "-c", CLIENT],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    timer = threading.Timer(timeout, proc.kill)                      # a pipe has no timeout of its own
+    timer.start()
+    try:
+        proc.stdin.write((json.dumps([endpoint, payload]) + "\n").encode())
+        proc.stdin.flush()
+        line = proc.stdout.readline()
+    finally:
+        timer.cancel()
+        proc.kill()
+        proc.wait()
+    if not line.endswith(b"\n"):
+        raise ConnectionError(f"no reply from sandbox '{conv_id}'")
+    return json.loads(line)
+
+
 def call(conv_id, endpoint, payload=None, timeout=30):
+    if WINDOWS:
+        return call_through_docker_exec(conv_id, endpoint, payload, timeout)
     if sys.platform == "darwin":                                     # Docker Desktop for Mac: the host cannot connect to the socket file
         conn = DockerExecHTTP(conv_id, timeout)
     else:                                                            # Linux: straight to the socket file. The docker exec relay works

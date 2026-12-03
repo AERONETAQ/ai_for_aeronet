@@ -35,7 +35,7 @@ from IPython.utils.capture import capture_output
 from traitlets.config import Config
 
 WORKSPACE = Path("/workspace")
-SOCKET = WORKSPACE / "exec.sock"
+SOCKET = Path(os.environ.get("EXEC_SOCKET", "/workspace/exec.sock"))    # Windows hosts put it in /tmp (sandbox.py start())
 WORKSPACE_CAP = int(float(os.environ.get("WORKSPACE_GB", "1")) * 1e9)   # bytes allowed in /workspace
 IDLE_SECONDS = float(os.environ.get("IDLE_MINUTES", "60")) * 60         # exit after this much inactivity
 CLIP = 4000                                                             # max chars per text field

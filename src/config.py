@@ -11,7 +11,7 @@ import sandbox as sb
 from . import PROJECT_ROOT
 
 CONFIG_FILE = Path(os.environ.get("AERONET_CONFIG", PROJECT_ROOT / "config" / "config.yaml"))
-_cfg = yaml.safe_load(CONFIG_FILE.read_text())
+_cfg = yaml.safe_load(CONFIG_FILE.read_text(encoding="utf-8"))
 
 # folders (a relative path starts at the project folder; an absolute one is taken as is)
 CONV_DIR = PROJECT_ROOT / _cfg["conversation_dir"]     # one sub-folder per conversation = the sandbox's /workspace
