@@ -6,7 +6,7 @@ here: create the table, insert a row, select all rows of this conversation (mana
 Everything else is plain Python on that list of rows.
 
 - all_turns(): every row, oldest first, stopped turns included (for cost and the last sandbox id).
-- recent_turns(): the last KEEP_TURNS rows with status = 'ok'. These reach the model in full.
+- recent_turns(): the last KEEP_TURNS rows with status = 'ok' or 'forced'. These reach the model in full.
 - older_turns(): the finished rows before those. The model gets one line each (model_summary) and can ask
   for the whole turn with fetch_turn.
 
@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS turns (
     conversation     TEXT,
     turn             INTEGER,  -- 1, 2, 3 ... within the conversation
     asked            TEXT,     -- UTC time of the question
-    status           TEXT,     -- ok | stopped (a usage limit ended the turn)
+    status           TEXT,     -- ok | forced (answered on the last call a limit allowed, or the harness had to correct the answer) | stopped (a usage limit ended the turn)
     question         TEXT,
     answer           TEXT,     -- NULL when stopped
     summary          TEXT,     -- one line: tools used, files written (read off the tool calls, no model)
@@ -63,15 +63,18 @@ def all_turns():
     return DB.execute("SELECT * FROM turns WHERE conversation = ? ORDER BY turn", (current.ID,)).fetchall()
 
 
+FINISHED = ("ok", "forced")   # turns with an answer; "stopped" has none
+
+
 def recent_turns():
-    """The last KEEP_TURNS turns that finished (status ok). Stopped turns are never shown to the model."""
-    finished = [t for t in all_turns() if t["status"] == "ok"]
+    """The last KEEP_TURNS turns that finished (status ok or forced). Stopped turns are never shown to the model."""
+    finished = [t for t in all_turns() if t["status"] in FINISHED]
     return finished[-config.KEEP_TURNS:]
 
 
 def older_turns():
     """The finished turns before the recent ones: the model sees them as one index line each."""
-    finished = [t for t in all_turns() if t["status"] == "ok"]
+    finished = [t for t in all_turns() if t["status"] in FINISHED]
     return finished[:-config.KEEP_TURNS]
 
 

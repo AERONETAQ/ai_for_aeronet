@@ -8,6 +8,11 @@ the others are named so the model can view_figure one. view_figure(name) returns
 same way. image_for_model(name) builds the label line + image pair for both; the token estimate is a pixel fit
 measured on GPT-5.6 Luna on 2026-09-30 (≈ 190 + 0.94 per 1000 px).
 """
+import io
+import os
+import re
+import stat
+
 from PIL import Image as PILImage
 from pydantic_ai.messages import BinaryImage
 import sandbox as sb
@@ -17,13 +22,53 @@ from ..conversation import current
 from ..conversation.sandbox_state import start_sandbox_if_needed
 
 
+FILE_NAME = re.compile(r"[\w.\-]+")       # a plain file name: no folder in it
+MAX_LINE = 2000                           # characters of one list line of a run_python result (variables, files): the
+                                          # sandbox makes these lists, and code can create a million variables or files
+MAX_IMAGE_MB = 10                         # a larger PNG is not sent to the model
+
+
+def clip_line(text):
+    """One line of a tool result, cut to MAX_LINE characters."""
+    return text if len(text) <= MAX_LINE else f"{text[:MAX_LINE]} ... [{len(text) - MAX_LINE} chars clipped]"
+
+
+def open_in_folder(folder, name):
+    """Open, for reading, a file the sandbox named: an open file, or None when the name is not a plain file
+    directly inside this conversation folder. The container writes its /workspace, so nothing in it is trusted:
+    - the name may hold no path (no "/", no "..");
+    - the file is opened WITHOUT following a link (O_NOFOLLOW) and the caller reads from what was opened, so
+      swapping the file for a link to another file of this machine, between a check and the read, gains nothing;
+    - only a regular file passes (O_NONBLOCK: a named pipe must not hang the open)."""
+    if not FILE_NAME.fullmatch(name) or name in (".", ".."):
+        return None
+    try:
+        fd = os.open(folder / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        return None
+    return os.fdopen(fd, "rb")
+
+
 def image_for_model(name):
-    """One PNG from /workspace as the model receives it: a label line, then the image itself."""
-    path = current.WORKSPACE / name
-    width, height = PILImage.open(path).size
+    """One PNG from /workspace as the model receives it: a label line, then the image itself; when the name is
+    not a readable PNG of this conversation, one line saying so."""
+    file = open_in_folder(current.WORKSPACE, name)
+    if file is None:
+        return [f"[image: {name}: not a file in /workspace, not shown]"]
+    with file:
+        if os.fstat(file.fileno()).st_size > MAX_IMAGE_MB * 1e6:
+            return [f"[image: {name}: larger than {MAX_IMAGE_MB} MB, not shown]"]
+        data = file.read()
+    try:
+        width, height = PILImage.open(io.BytesIO(data)).size
+    except Exception:
+        return [f"[image: {name}: not a readable image, not shown]"]
     tokens = int(190 + 0.94 * width * height / 1000)      # fitted on Luna 2026-09-30; the API does not report image tokens
     label = f"[image: {name}, {width}x{height} px, ≈{tokens} tokens]"
-    return [label, BinaryImage.from_path(path)]
+    return [label, BinaryImage(data=data, media_type="image/png")]
 
 
 def run_python(code: str, timeout: int = 60) -> str | list:
@@ -43,7 +88,8 @@ def run_python(code: str, timeout: int = 60) -> str | list:
     Limits: no network and no files outside /data (read-only) and /workspace; memory, CPU and storage caps as in
     the sandbox environment block of the system prompt, and a cell that exceeds them or the timeout (default 60 s)
     is killed, the variables of a killed kernel are gone (files stay); a failed cell leaves nothing behind and is
-    re-run from scratch; nothing is shown beyond 4000 characters per field and 4 images per call.
+    re-run from scratch; nothing is shown beyond 4000 characters per field and 4 images per call; a DuckDB
+    relation that is not run (.df()) comes back as "a query that has not run yet", not as a table.
     What comes back, like a notebook cell:
     - stdout: everything you print(); stderr: warnings.
     - result: the value of the last expression if it is not an assignment (a DataFrame comes back as shape, dtypes,
@@ -63,6 +109,7 @@ def run_python(code: str, timeout: int = 60) -> str | list:
         timeout: seconds the cell may run before it is killed (default 60, at most 110: the tool call itself is cut
             off at 120 s, so a longer step is split into cells, never given a bigger timeout).
     '''
+    timeout = max(1, min(int(timeout), 110))      # whatever the model asks for: 0 would switch the cell's timer off
     start_sandbox_if_needed()
     r = sb.exec_code(current.ID, code, timeout)
     out = []
@@ -70,10 +117,10 @@ def run_python(code: str, timeout: int = 60) -> str | list:
     if r.get("stderr"):       out.append("stderr:\n" + r["stderr"].rstrip())
     if r.get("error"):        out.append("ERROR: " + r["error"])
     if r.get("result"):       out.append("result:\n" + r["result"])
-    if r.get("figures"):      out.append("figures saved: " + ", ".join(r["figures"]))
-    if r.get("new_files"):    out.append("files written: " + ", ".join(r["new_files"]))
-    if r.get("vars_new"):     out.append(f"new variables: {r['vars_new']}")
-    if r.get("vars_changed"): out.append(f"changed variables: {r['vars_changed']}")
+    if r.get("figures"):      out.append(clip_line("figures saved: " + ", ".join(r["figures"])))
+    if r.get("new_files"):    out.append(clip_line("files written: " + ", ".join(r["new_files"])))
+    if r.get("vars_new"):     out.append(clip_line(f"new variables: {r['vars_new']}"))
+    if r.get("vars_changed"): out.append(clip_line(f"changed variables: {r['vars_changed']}"))
     if "elapsed_s" in r:      out.append(f"[{r['elapsed_s']} s | memory used {r['rss_mb']} of {r.get('memory_limit_mb')} MB]")
     text = "\n".join(out) or "(no output)"
 
@@ -87,7 +134,7 @@ def run_python(code: str, timeout: int = 60) -> str | list:
         content += image_for_model(name)
     not_shown = figures[config.MAX_IMAGES_PER_CALL:]
     if not_shown:
-        content.append(f"[{len(not_shown)} more figures saved but not shown: {', '.join(not_shown)}; view_figure(name) shows one]")
+        content.append(clip_line(f"[{len(not_shown)} more figures saved but not shown: {', '.join(not_shown)}; view_figure(name) shows one]"))
     return content
 
 
@@ -96,8 +143,9 @@ def view_figure(name: str) -> str | list:
     Do NOT use it for figures made in this question: every run_python result already shows you the PNGs it saved,
     and once you have seen an image it stays in front of you. Use it only when the question depends on what an
     older figure shows and the earlier answer does not already say it. Each image costs a few hundred tokens.
-    Limits: PNG files of this conversation's /workspace only (no CSV, no other conversation); a file the storage
-    guard deleted is gone; it shows the image, it does not read numbers off it for you.
+    Limits: PNG files directly in this conversation's /workspace only (no CSV, no sub-folder, no link, no other
+    conversation), at most 10 MB; a file the storage guard deleted is gone; it shows the image, it does not read
+    numbers off it for you.
 
     Args:
         name: the PNG's file name in /workspace as an earlier answer gave it ("gsfc_annual_aod500.png"; a
@@ -106,6 +154,7 @@ def view_figure(name: str) -> str | list:
     name = name.replace("sandbox:", "").replace("/workspace/", "")    # accept the full path too
     if not name.lower().endswith(".png"):
         return f"{name}: only PNG files can be viewed"
-    if not (current.WORKSPACE / name).exists():
+    content = image_for_model(name)
+    if "not a file in /workspace" in content[0]:
         return f"{name}: no such file in /workspace (check the name in the earlier answer). The file could also have been deleted! or maybe check the spelling of the name."
-    return image_for_model(name)
+    return content

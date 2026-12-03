@@ -1,5 +1,5 @@
 """Section 4 · fetch_turn: the earlier turns of this conversation, read from SQLite. No model, no sandbox."""
-from ..conversation.store import all_turns, recent_turns
+from ..conversation.store import all_turns, recent_turns, FINISHED
 
 
 def fetch_turn(turns: list[int]) -> str:
@@ -18,7 +18,7 @@ def fetch_turn(turns: list[int]) -> str:
     for n in turns:
         row = None
         for t in all_turns():
-            if t["turn"] == n and t["status"] == "ok":
+            if t["turn"] == n and t["status"] in FINISHED:
                 row = t
         if row is None:
             parts.append(f"turn {n}: no such turn")

@@ -44,9 +44,11 @@ def show_turn(row, show):
     when the matching terminal.verbose flag (show) is on."""
     console.rule(f"turn {row['turn']}")
     console.print(f"[bold cyan]Q:[/] {escape(row['question'])}")
-    if row["status"] != "ok":
+    if row["status"] == "stopped":
         console.print("[red]stopped by a usage limit: no answer stored[/]")
     else:
+        if row["status"] == "forced":
+            console.print("[yellow]forced: a usage limit or the retry budget ended the question; the answer may be partial[/]")
         console.print(Panel(Markdown(render(row["answer"])), title="answer", border_style="green"))
         if show.get("summary"):
             console.print(f"[dim]summary: {escape(row['model_summary'] or '')}[/]")

@@ -15,6 +15,7 @@ in start_sandbox_if_needed(); the functions print nothing, the terminal narrates
 """
 import json
 import subprocess
+from datetime import datetime, timezone
 
 import sandbox as sb
 
@@ -22,7 +23,8 @@ from .. import config
 from . import current
 from .store import all_turns, recent_turns
 
-LAST_STOP_REASON = "unknown"      # why the sandbox was last found stopped; only used in the restart note
+MAX_VARIABLES_SHOWN = 100           # of the state block: code in the sandbox can create any number of variables
+LAST_STOP_REASON = sb.STOP_REASON   # the one message for a stopped sandbox (restart note + terminal); never read from /workspace
 
 
 def sandbox_id():
@@ -60,18 +62,12 @@ def check_tables():
 
 
 def start_sandbox_if_needed():
-    """Start the sandbox when it is not running, remembering why the previous one stopped."""
-    global LAST_STOP_REASON
+    """Start the sandbox when it is not running."""
     if sb.running(current.ID):
         return
     check_tables()
     check_slot()
-    killed_file = current.WORKSPACE / "_killed.txt"          # the sandbox writes its reason here when it stops itself
-    if killed_file.exists():
-        LAST_STOP_REASON = killed_file.read_text().strip()
-    else:
-        LAST_STOP_REASON = "no reason recorded: memory limit, host restart or stopped by hand"
-    sb.start(current.ID, **config.SANDBOX)                   # deletes _killed.txt, so it is read first
+    sb.start(current.ID, **config.SANDBOX)
 
 
 def sandbox_restarted():
@@ -95,18 +91,24 @@ def variable_meanings():
 
 
 def state_block(restart_note=None):
-    """The text put on top of every question: what the sandbox holds right now."""
+    """The text put on top of every question: the time now and what the sandbox holds right now. The time is here
+    and not in the system prompt because it changes: the system prompt is the same text for every question, so it
+    is read from the prompt cache."""
     state = sb.state(current.ID)
     meanings = variable_meanings()
-    lines = ["### sandbox state now"]
+    now = datetime.now(timezone.utc)
+    lines = ["### sandbox state now", f"time now: {now:%Y-%m-%d %H:%M} UTC ({now:%A})"]
 
     if restart_note:
         lines.append(f"kernel: {restart_note}")
 
     if state["vars"]:
         lines.append("variables (name: type — what it holds):")
-        for name, vtype in state["vars"].items():
-            lines.append(f"  {name}: {vtype} — {meanings.get(name, 'not described')}")
+        shown = list(state["vars"].items())[:MAX_VARIABLES_SHOWN]
+        for name, vtype in shown:
+            lines.append(f"  {name}: {vtype} — {meanings.get(name, 'not described')}"[:500])
+        if len(state["vars"]) > len(shown):
+            lines.append(f"  ... and {len(state['vars']) - len(shown)} more variables, not listed")
     else:
         lines.append("variables: none")
 

@@ -11,7 +11,7 @@ Python code in ONE persistent IPython shell. Variables survive between calls.
 Two watchdog threads end the process (run the container with --rm and Docker removes it):
   * idle:    no request for IDLE_MINUTES
   * storage: /workspace above WORKSPACE_GB -> newest files deleted until under the cap, then exit
-Before exiting they write the reason to /workspace/_killed.txt so the host can tell the agent.
+Before exiting they print the reason to the container log. The host never reads a file from /workspace.
 """
 import json, os, re, signal, socketserver, sys, threading, time
 from http.server import BaseHTTPRequestHandler
@@ -36,10 +36,10 @@ from traitlets.config import Config
 
 WORKSPACE = Path("/workspace")
 SOCKET = WORKSPACE / "exec.sock"
-KILLED = WORKSPACE / "_killed.txt"
 WORKSPACE_CAP = int(float(os.environ.get("WORKSPACE_GB", "1")) * 1e9)   # bytes allowed in /workspace
 IDLE_SECONDS = float(os.environ.get("IDLE_MINUTES", "60")) * 60         # exit after this much inactivity
 CLIP = 4000                                                             # max chars per text field
+LAZY_QUERY = "DuckDBPyRelation (a query that has not run yet: add .df() to run it and get the table)"
 last_activity = time.time()
 
 STARTUP = """
@@ -97,6 +97,8 @@ def describe(obj):
         if isinstance(obj, (list, tuple, set, dict)):
             first = next(iter(obj.values() if isinstance(obj, dict) else obj), None)
             return f"{type(obj).__name__}({len(obj)}" + (f" of {type(first).__name__})" if first is not None else ")")
+        if type(obj).__name__ == "DuckDBPyRelation":
+            return LAZY_QUERY                               # asking a DuckDB relation for its shape would run the query
         shape = getattr(obj, "shape", None)
         return f"{type(obj).__name__}{tuple(shape)}" if shape is not None else type(obj).__name__
     except Exception:
@@ -106,6 +108,8 @@ def describe(obj):
 def preview(obj):
     if obj is None:
         return None
+    if type(obj).__name__ == "DuckDBPyRelation":
+        return LAZY_QUERY                                   # its repr would run the query, outside the cell timeout
     if isinstance(obj, pd.DataFrame):
         return clip(f"DataFrame {obj.shape}\ndtypes:\n{obj.dtypes.to_string()}\n\n"
                     f"head:\n{obj.head().to_string()}\n\ntail:\n{obj.tail().to_string()}")   # to_string: never hide columns with ...
@@ -121,13 +125,13 @@ def snapshot():
 
 
 def files():
-    return sorted(str(p.relative_to(WORKSPACE)) for p in WORKSPACE.rglob("*") if p.is_file() and p not in (SOCKET, KILLED))
+    return sorted(str(p.relative_to(WORKSPACE)) for p in WORKSPACE.rglob("*") if p.is_file() and p != SOCKET)
 
 
 def file_stamps():
     """{name: (mtime_ns, size)} of every file in /workspace: a cell that overwrites a file changes its stamp."""
     return {str(p.relative_to(WORKSPACE)): (p.stat().st_mtime_ns, p.stat().st_size)
-            for p in WORKSPACE.rglob("*") if p.is_file() and p not in (SOCKET, KILLED)}
+            for p in WORKSPACE.rglob("*") if p.is_file() and p != SOCKET}
 
 
 def workspace_bytes():
@@ -172,7 +176,6 @@ signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))   # so `docker stop` is in
 
 
 def die(reason):
-    KILLED.write_text(reason)
     print(reason, flush=True)
     os._exit(3)
 

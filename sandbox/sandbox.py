@@ -5,13 +5,16 @@ the 4 endpoints of exec_server.py (exec / state / reset / env) over its Unix soc
 Folders:  <repo>/conversation_data/<conversation_id>/  = the container's /workspace  (gitignored)
 Container name = conversation_id.
 """
-import hashlib, http.client, json, os, socket, subprocess, threading, time
+import hashlib, http.client, json, os, socket, subprocess, sys, threading, time
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR     = PROJECT_ROOT / "DATA" / "PROCESSED"     # every parquet the notebooks wrote, mounted read-only under /data
 CONV_DIR     = PROJECT_ROOT / "conversation_data"     # one sub-folder per conversation (gitignored)
 IMAGE        = "aeronet-sandbox"
+STOP_REASON  = ("stopped by one of: the memory limit, the /workspace storage cap (newest files deleted to get "
+                "back under it), the idle timeout, or the user")  # the one message for a gone container. The host never reads
+                                                                  # a file from /workspace: the container could make it a symlink
 
 
 def _folder_bytes(folder):
@@ -41,21 +44,16 @@ def _host_storage_guard(conv_id, container_id, cap):
         used = _folder_bytes(ws)
         if used <= cap:
             continue
-        reason = f"storage cap exceeded: /workspace went over {cap/1e9:g} GB. Sandbox killed by the host"
-        (ws / "_killed.txt").write_text(reason)                          # written BEFORE the kill: exec_code reads it the moment the socket dies
         stop(conv_id)                                                    # docker rm -f: immediate, nothing inside can block it
         used = _folder_bytes(ws)                                         # measure again now that nothing else writes or deletes
-        deleted = []
-        keep = {ws / "exec.sock", ws / "_killed.txt"}
-        for p in sorted((p for p in ws.rglob("*") if p.is_file() and not p.is_symlink() and p not in keep),
+        for p in sorted((p for p in ws.rglob("*") if p.is_file() and not p.is_symlink() and p != ws / "exec.sock"),
                         key=lambda p: p.lstat().st_mtime, reverse=True):  # newest first, like exec_server
             if used <= cap:
                 break
             used -= p.lstat().st_size
             p.unlink()
-            deleted.append(p.name)
-        (ws / "_killed.txt").write_text(f"{reason}; newest files deleted to get back under the cap: {deleted}")
-        return
+        return                                                           # no note written: the host never touches a file in /workspace
+                                                                         # (the container could make it a symlink to a file of this machine)
 
 
 BUILD_INPUTS = ["Dockerfile", "exec_server.py", "download_natural_earth.py"]   # what the image is made of
@@ -87,7 +85,6 @@ def start(conv_id, memory="2g", cpus=2, workspace_gb=1, idle_minutes=60):
     """docker run with every limit; returns /env once the server answers."""
     ws = CONV_DIR / conv_id
     ws.mkdir(parents=True, exist_ok=True)
-    (ws / "_killed.txt").unlink(missing_ok=True)
     stop(conv_id)                                                    # never two containers for one conversation
     ensure_image()
     cmd =["docker", "run", "-d", "--rm", "--name", conv_id,
@@ -98,6 +95,7 @@ def start(conv_id, memory="2g", cpus=2, workspace_gb=1, idle_minutes=60):
         "--read-only", "--tmpfs", "/tmp:size=256m",                  # image files can't be changed; /tmp is small
         "--ulimit", f"fsize={int(workspace_gb * 1e9)}",              # no single file above N GB (kernel enforced)
         "--cap-drop", "ALL",                                         # no privileges at all
+        "--security-opt", "no-new-privileges",                       # and no way to gain any (setuid programs)
         "--user", f"{os.getuid()}:{os.getgid()}",                    # files it writes are yours, not root's
         "-e", f"WORKSPACE_GB={workspace_gb}", "-e", f"IDLE_MINUTES={idle_minutes}",
         "-v", f"{DATA_DIR}:/data:ro",                                # the data folder (the parquet tables), read-only
@@ -129,15 +127,15 @@ def running(conv_id):
     return out.stdout.strip() != ""
 
 
-# class UnixHTTP(http.client.HTTPConnection):                          # HTTP over the socket file in the workspace
-#     def __init__(self, path, timeout):
-#         super().__init__("localhost", timeout=timeout)
-#         self.path = path
+class UnixHTTP(http.client.HTTPConnection):                          # HTTP over the socket file in the workspace (Linux)
+    def __init__(self, path, timeout):
+        super().__init__("localhost", timeout=timeout)
+        self.path = path
 
-#     def connect(self):
-#         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-#         self.sock.settimeout(self.timeout)
-#         self.sock.connect(self.path)
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.path)
 
 RELAY = r"""
 import socket, sys, threading
@@ -195,9 +193,11 @@ class DockerExecHTTP(http.client.HTTPConnection):
 
 
 def call(conv_id, endpoint, payload=None, timeout=30):
-    # conn = UnixHTTP(str(CONV_DIR / conv_id / "exec.sock"), timeout)
-    conn = DockerExecHTTP(conv_id, timeout)
-
+    if sys.platform == "darwin":                                     # Docker Desktop for Mac: the host cannot connect to the socket file
+        conn = DockerExecHTTP(conv_id, timeout)
+    else:                                                            # Linux: straight to the socket file. The docker exec relay works
+        conn = UnixHTTP(str(CONV_DIR / conv_id / "exec.sock"), timeout)   # here too but lost 1 reply in 10 (measured 2026-12-03) and
+                                                                     # takes 200 ms per call against 3 ms
     if payload is None:                                              # GET: no body, the server never reads one
         conn.request("GET", endpoint)
     else:
@@ -217,8 +217,13 @@ def exec_code(conv_id, code, timeout=60):
     """Run one cell. Never raises: a dead container comes back as ok=False with an explanation."""
     try:
         return call(conv_id, "/exec", {"code": code, "timeout": timeout}, timeout=timeout + 10)
-    except OSError:                                                  # socket refused / reset = container is gone
-        killed = CONV_DIR / conv_id / "_killed.txt"                  # the server leaves its reason there ...
-        reason = killed.read_text() if killed.exists() else "killed by the memory limit"   # ... except when the kernel OOM-kills it
-        return {"ok": False, "error": f"sandbox '{conv_id}' is not running: {reason}. "
+    except OSError as e:                                             # socket refused / reset / timed out
+        time.sleep(1)                                                # a container killed this instant (memory limit) is still
+                                                                     # listed as running for a moment: measured 2026-12-03
+        if running(conv_id):                                         # the server dropped this one request (a crash in the
+            return {"ok": False,                                     # handler, or the socket timed out); the kernel is alive
+                    "error": f"the sandbox did not answer this call ({type(e).__name__}): the cell may not have run "
+                             f"to the end. Variables and files are kept (the next result lists what changed). Run the cell again, "
+                             f"simpler, or with a longer timeout."}
+        return {"ok": False, "error": f"sandbox '{conv_id}' is not running: {STOP_REASON}. "   # the container is gone
                                       f"All variables are lost, files are kept. start('{conv_id}') gives a fresh sandbox."}

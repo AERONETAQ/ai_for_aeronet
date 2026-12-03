@@ -31,7 +31,10 @@ def history_for_model():
 
     # turns older than the last KEEP_TURNS: one line each, the model can fetch_turn any of them
     if older_turns():
-        lines = ["Earlier turns, one line each (fetch_turn gives the full question and answer):"]
+        lines = ["Earlier turns, one line each. When the question refers to one of them (an earlier result, site, file, "
+                 "figure, \"the ranking from before\", \"everything so far\"), call fetch_turn with the turn number(s) first: "
+                 "the line is a reminder, not the result. fetch_turn returns no variables; the state block says what still "
+                 "exists in the kernel. The turns after this index are in full already and need no fetch_turn."]
         for t in older_turns():
             line = f"turn {t['turn']}: {t['model_summary']}"
             if " | files: " in t["summary"]:                # the files it wrote, from the [this turn did] line

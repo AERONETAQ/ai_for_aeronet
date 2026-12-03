@@ -70,11 +70,13 @@ larger than the sandbox memory, so what you load is planned before every cell. W
 
 CONVERSATION_RULES = f"""
 ### the conversation
-- One sandbox serves the whole conversation. Every question starts with a "sandbox state now" block: the variables
-  in the kernel (type, shape, columns) with what they hold as you described them earlier, memory and storage
-  against their limits. The last {config.KEEP_TURNS} turn(s) appear in full: "[turn N] question", the answer, and one
-  line recording what that turn did: tools used and files written; a file marked "(deleted since)" is no longer in
-  /workspace. Only the state block is current; never assume a variable exists unless it is listed there.
+- One sandbox serves the whole conversation. Every question starts with a "sandbox state now" block: the time now
+  (UTC), the variables in the kernel (type, shape, columns) with what they hold as you described them earlier,
+  memory and storage against their limits. "now", "today", "this year", "the last 12 months" are counted from that
+  time, never guessed; the record of a site ends before it, so check the last date in the table. The last
+  {config.KEEP_TURNS} turn(s) appear in full: "[turn N] question", the answer, and one line recording what that turn did: tools
+  used and files written; a file marked "(deleted since)" is no longer in /workspace. Only the state block is
+  current; never assume a variable exists unless it is listed there.
 - Older turns appear only in the "Earlier turns" index, one line each with their turn number. When the question
   refers to one of them (an earlier result, site, file, figure, "the ranking from before", "everything so far"),
   call fetch_turn with the turn number(s) first: the index line is a reminder, not the result. Numbers about an
