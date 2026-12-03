@@ -5,8 +5,12 @@ the tools read the current conversation when they run. Nothing here calls the mo
 Every terminal is its own process: open another terminal, run the same command, /new or /load another
 conversation; the container limit in the config is counted across all of them.
 """
-import readline  # noqa: F401  (arrow keys and input history in input())
 import signal
+
+try:
+    import readline  # noqa: F401  (arrow keys and input history in input())
+except ImportError:  # Windows has no readline; its console gives input() arrow keys and history itself
+    pass
 
 import sandbox as sb
 
